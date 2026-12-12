@@ -29,8 +29,10 @@ RUN /venv/bin/pip install --upgrade pip && \
 # Install dependencies required for Miniconda installation
 RUN apt-get update && apt-get install -y wget bzip2 && rm -rf /var/lib/apt/lists/*
 
-# Download and install Miniconda into /opt/miniconda
-RUN wget https://repo.anaconda.com/miniconda/Miniconda3-latest-Linux-x86_64.sh -O /miniconda.sh && \
+# Download and install Miniforge into /opt/miniconda
+# Miniforge (conda-forge only): avoids the Anaconda 'defaults' channel Terms-of-Service prompt that
+# breaks non-interactive builds. Installed to the same path, so conda.sh stays at /opt/miniconda.
+RUN wget https://github.com/conda-forge/miniforge/releases/latest/download/Miniforge3-Linux-x86_64.sh -O /miniconda.sh && \
     bash /miniconda.sh -b -p /opt/miniconda && \
     rm /miniconda.sh
 
@@ -45,6 +47,20 @@ COPY R_environment.yml .
 
 # Create the Conda environment from the YAML file
 RUN conda env create -f R_environment.yml
+
+# === Apple Silicon (Docker + Rosetta) compatibility ===
+# Some FreeSurfer binaries in the base image are UPX-compressed (e.g. analyzeto4dfp,
+# imgreg_4dfp, mri_info). UPX's self-unpacking stub segfaults under Rosetta, which
+# breaks talairach_avi (needed for eTIV). Decompressing them changes nothing on
+# native x86_64 but lets the image run on Apple Silicon Macs.
+RUN apt-get update && apt-get install -y --no-install-recommends upx-ucl && \
+    cd /opt/freesurfer/bin && \
+    for f in *; do \
+      if [ -f "$f" ] && head -c 4096 "$f" | grep -aq 'UPX!'; then \
+        upx -d -q "$f" >/dev/null && echo "unpacked $f"; \
+      fi; \
+    done && \
+    apt-get purge -y upx-ucl && apt-get autoremove -y && rm -rf /var/lib/apt/lists/*
 
 # === Switch Back to FastSurfer's Default User ===
 USER nonroot

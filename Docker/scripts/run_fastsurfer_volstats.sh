@@ -30,7 +30,10 @@ if [ ! -e "${dest_dir}/${sub}/stats/aseg+DKT.stats" ]; then
                         --t1 $t1 \
                         --fs_license /fastsurfer/kinderseg/.license \
                         --seg_only \
-                        --tal_reg
+                        --tal_reg || {
+        echo "ERROR: FastSurfer failed for $sub (see scripts/deep-seg.log and mri/transforms/talairach_avi.log). Stopping Kinderseg."
+        exit 1
+    }
 
 
 ##CHECK  flags
@@ -54,7 +57,10 @@ if [ ! -e "${dest_dir}/${sub}/stats/volume.stats.csv" ]; then
                     --skip --all-segs \
                     --tablefile "${dest_dir}/${sub}/stats/volume.stats.csv" \
                     --statsfile="aseg+DKT.stats" \
-                    --common-segs --meas volume
+                    --common-segs --meas volume || {
+        echo "ERROR: asegstats2table failed for $sub. Stopping Kinderseg."
+        exit 1
+    }
 
 
 else

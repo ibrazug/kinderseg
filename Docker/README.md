@@ -26,6 +26,7 @@ The output of the KinderSeg pipeline is organized as follows:
 │   ├── eTIV.stats.csv
 │   └── volume.stats.csv
 ├── GrowthChart.jpg
+├── Kinderseg_labels.nvd
 ├── masks/
 │   ├── T1.nii.gz
 │   ├── seg_mask.nii.gz
@@ -35,7 +36,6 @@ The output of the KinderSeg pipeline is organized as follows:
 │       ├── seg_Brainstem.nii.gz
 │       ├── seg_Cerebellum.nii.gz
 │       ├── seg_Cingulate.nii.gz
-│       ├── seg_CorpusCallosum.nii.gz
 │       ├── seg_Frontal.nii.gz
 │       ├── seg_Frontal_Parietal.nii.gz
 │       ├── seg_Hippocampus.nii.gz
@@ -57,7 +57,8 @@ The output of the KinderSeg pipeline is organized as follows:
 - stats: Contains statistical output files. 16_Volumes.csv includes the absolute volume of each ROI.
 - masks: New folder for storing generated mask files.
 - kinderseglogYYYYMMDD_HHMMSS.log: Log file containing processing details and duration.
-- modified_FreeSurferColorLUT_16ROI.txt: This can be used to name the masks correctly while viewing with [Freeview](https://surfer.nmr.mgh.harvard.edu/fswiki/FreeviewGuide/FreeviewGeneralUsage)
+- modified_FreeSurferColorLUT_16ROI.txt: This can be used to name the masks correctly while viewing with [Freeview](https://surfer.nmr.mgh.harvard.edu/fswiki/FreeviewGuide/FreeviewGeneralUsage). It has 16 rows: 0 = Unknown and the 15 ROIs (1 Frontal … 15 Temporal). The corpus callosum is part of `WM`.
+- Kinderseg_labels.nvd: [NiiVue](https://niivue.com) document with the T1 image and `seg_mask` as a labelled overlay (region names, colours, legend). Open it, e.g., with the NiiVue extension for VS Code.
 
 ## Usage
 To run the KinderSeg pipeline, use the following command:
@@ -87,10 +88,24 @@ Parameters
 <age>: The age of the subject (must be between 3 and 19).
 <threads> (optional; default = 4): number of threads allocated for FastSurfer.
 
+### Apple Silicon (M-series Macs)
+The image is x86_64 and runs under Docker Desktop's Rosetta emulation (no GPU, so expect roughly 20–30 min per subject).
+Add `--platform linux/amd64` and leave out `--gpus all`:
+
+```
+docker run --rm --platform linux/amd64 \
+    -v </Users/me/my_mri_data>:/data \
+    -v </Users/me/output>:/output \
+    kinderseg \
+    --age <age> \
+    --threads <threads>
+```
+
+The Dockerfile decompresses FreeSurfer's UPX-packed binaries. Without that step, `talairach_avi` segfaults under Rosetta and no eTIV/stats are produced.
+
 
 
 ## TODO 
-- check if fastsurfer segmentation is done crrectly before running python and R scripts
 - specfiy conda version in RUN wget https://repo.anaconda.com/miniconda/Miniconda3-latest-Linux-x86_64.sh -O miniconda.sh && \
 - specfiy lapy version in environment.yml
 
