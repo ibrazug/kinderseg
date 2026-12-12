@@ -5,6 +5,8 @@ import numpy as np
 from fsl.wrappers import fslreorient2std
 import logging
 import re
+import json
+import base64
 
 # Configure logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
@@ -60,9 +62,29 @@ sumroi = {
 for roi_category in sumroi:
     sumroi[roi_category] += [i.replace('.', '-') for i in sumroi[roi_category]]
 
-# Create mapping dictionaries
+# Create mapping dictionaries (label value in seg_mask -> ROI name): 1..15
 our_map = {roi: idx + 1 for idx, roi in enumerate(sumroi.keys())}
 our_map_inv = {v: k for k, v in our_map.items()}
+
+# Colours per ROI (R, G, B). The corpus callosum is part of 'WM', so there is no separate label for it.
+roi_colors = {
+    'Frontal': (70, 130, 180),
+    'Hippocampus': (245, 245, 245),
+    'Frontal_Parietal': (205, 62, 78),
+    'Parietal': (120, 18, 134),
+    'Insula': (196, 58, 250),
+    'Cingulate': (0, 148, 0),
+    'Occipital': (220, 248, 164),
+    'BasalGanglia': (230, 148, 34),
+    'Thalamus': (0, 118, 14),
+    'Cerebellum': (230, 220, 70),
+    'Ventricles': (236, 13, 176),
+    'VentralDC': (12, 48, 255),
+    'WM': (204, 182, 142),
+    'Brainstem': (42, 204, 164),
+    'Temporal': (119, 159, 176),
+}
+LABEL_COLORMAP_NAME = 'Kinderseg ROIs'
 
 # Load FreeSurfer LUT file and create label dictionaries
 fs_labels_path = os.path.join(freesurfer_dir, 'FreeSurferColorLUT.txt')
@@ -88,65 +110,130 @@ def convert_mgz_to_nii(sub_dir):
     nib.save(t1w_nii, dest_fullpath)
     logging.info(f"Converted T1.mgz to NIfTI: {dest_fullpath}")
 
-# Function to create summary and individual masks
+def save_label_nifti(arr, affine, path):
+    # Save as exact uint8 integers (no scl_slope/scl_inter), flagged as a label map.
+    img = nib.Nifti1Image(arr.astype(np.uint8), affine)
+    img.header.set_data_dtype(np.uint8)
+    img.header.set_intent('label')
+    nib.save(img, path)
+
+# Function to create summary and individual masks; returns the ROI label array (uint8)
 def create_masks(sub_dir):
     sid = os.path.basename(os.path.normpath(sub_dir))
     mask_mgz = nib.load(os.path.join(sub_dir, 'mri/aparc.DKTatlas+aseg.deep.mgz'))
-    mask_arr = mask_mgz.get_fdata().copy()
+    fs_arr = np.asarray(mask_mgz.dataobj).astype(np.int64)
 
-    for roi in our_map.keys():
-        values = sumroi_num[roi]
-        for v in values:
-            mask_arr = np.where(mask_arr == v, our_map[roi] * 1e4, mask_arr).astype(int)
+    # Lookup table: FreeSurfer label -> Kinderseg ROI label (0 = not part of any ROI)
+    lookup = np.zeros(max(int(fs_arr.max()), max(d) ) + 1, dtype=np.uint8)
+    for roi, values in sumroi_num.items():
+        lookup[values] = our_map[roi]
+    mask_arr = lookup[fs_arr]
 
-    mask_arr = np.where(mask_arr < 1e4, 0, mask_arr) / 1e4
-    mask_nii = nib.Nifti1Image(mask_arr, header=mask_mgz.header, affine=mask_mgz.affine)
     seg_mask_path = os.path.join(dest_dir, sid,'masks','seg_mask.nii.gz')
     os.makedirs(os.path.dirname(seg_mask_path), exist_ok=True)
-    nib.save(mask_nii, seg_mask_path)
+    save_label_nifti(mask_arr, mask_mgz.affine, seg_mask_path)
     logging.info(f"Created summary mask: {seg_mask_path}")
 
     # Create individual masks
-    for v in np.unique(mask_arr).astype(int):
+    roi_nii_path = os.path.join(dest_dir, sid,'masks', 'individual masks')
+    os.makedirs(roi_nii_path, exist_ok=True)
+    for v in np.unique(mask_arr):
+        v = int(v)
         if v != 0:
-            roi_mask = np.where(mask_arr == v, mask_arr, 0)
-            roi_nii = nib.Nifti1Image(roi_mask, header=mask_mgz.header, affine=mask_mgz.affine)
-            roi_nii_path = os.path.join(dest_dir, sid,'masks', 'individual masks')
+            roi_mask = np.where(mask_arr == v, v, 0)
             roi_nii_name = os.path.join(roi_nii_path, f'seg_{our_map_inv[v]}.nii.gz')
-            if not os.path.exists(roi_nii_path):
-                os.makedirs(roi_nii_path)
-            
-            nib.save(roi_nii, roi_nii_name)
+            save_label_nifti(roi_mask, mask_mgz.affine, roi_nii_name)
             logging.info(f"Created individual mask for ROI {our_map_inv[v]}: {roi_nii_name}")
+
+    return mask_mgz, mask_arr
+
+def label_colormap():
+    # NiiVue label colormap: index 0 transparent, 1..15 = ROIs
+    names = ['Unknown'] + [our_map_inv[i] for i in range(1, len(our_map) + 1)]
+    rgb = [(0, 0, 0)] + [roi_colors[n] for n in names[1:]]
+    return {
+        'R': [c[0] for c in rgb], 'G': [c[1] for c in rgb], 'B': [c[2] for c in rgb],
+        'A': [0] + [255] * (len(rgb) - 1),
+        'I': list(range(len(rgb))),
+        'labels': names,
+    }
+
+def create_freesurfer_color_lut(filename):
+    # Generated from our_map/roi_colors so it always matches the values in seg_mask.nii.gz
+    lines = ["# No. Label Name                          R    G    B    A"]
+    lines.append(f"{0:>2}   {'Unknown':<32}{0:>4} {0:>4} {0:>4}    0")
+    for v in range(1, len(our_map) + 1):
+        r, g, b = roi_colors[our_map_inv[v]]
+        lines.append(f"{v:>2}   {our_map_inv[v]:<32}{r:>4} {g:>4} {b:>4}    0")
+    with open(filename, 'w') as file:
+        file.write("\n".join(lines) + "\n")
+
+def _nv_volume(name, arr, affine, zooms, colormap, opacity, cal_min, cal_max, label=False):
+    # One embedded uint8 volume in NiiVue document (format version 11) layout
+    arr = np.ascontiguousarray(arr.astype(np.uint8))
+    nx, ny, nz = arr.shape[:3]
+    hdr = {
+        'littleEndian': True, 'dim_info': 0,
+        'dims': [3, nx, ny, nz, 1, 1, 1, 1],
+        'pixDims': [1, float(zooms[0]), float(zooms[1]), float(zooms[2]), 1, 1, 1, 1],
+        'intent_p1': 0, 'intent_p2': 0, 'intent_p3': 0,
+        'intent_code': 1002 if label else 0,
+        'datatypeCode': 2, 'numBitsPerVoxel': 8,
+        'slice_start': 0, 'vox_offset': 352, 'scl_slope': 1, 'scl_inter': 0,
+        'slice_end': 0, 'slice_code': 0, 'xyzt_units': 0,
+        'cal_max': cal_max, 'cal_min': cal_min, 'slice_duration': 0, 'toffset': 0,
+        'description': '', 'aux_file': '', 'qform_code': 0, 'sform_code': 1,
+        'quatern_b': 0, 'quatern_c': 0, 'quatern_d': 0,
+        'qoffset_x': 0, 'qoffset_y': 0, 'qoffset_z': 0,
+        'affine': [[float(x) for x in row] for row in affine],
+        'intent_name': LABEL_COLORMAP_NAME if label else '', 'magic': 'n+1',
+    }
+    return {
+        'url': name, 'name': name, 'colormap': colormap, 'colormapNegative': '',
+        'opacity': opacity, 'calMin': cal_min, 'calMax': cal_max,
+        'calMinNeg': {'$num': 'NaN'}, 'calMaxNeg': {'$num': 'NaN'},
+        'colormapType': 0, 'isTransparentBelowCalMin': True, 'modulateAlpha': 0,
+        'isColorbarVisible': not label, 'isLegendVisible': True, 'frame4D': 0,
+        'data': {
+            'hdr': hdr,
+            # NIfTI voxel order: x fastest (Fortran order)
+            'img': {'$ta': 'Uint8Array', 'b64': base64.b64encode(arr.tobytes(order='F')).decode('ascii')},
+            'datatypeCode': 2,
+        },
+    }
+
+# NiiVue document: T1 (orig.mgz) with the ROI mask as labelled overlay.
+# Opens in NiiVue (e.g. the NiiVue VS Code extension) with region names and a legend.
+def create_niivue_document(sub_dir, mask_mgz, mask_arr):
+    sid = os.path.basename(os.path.normpath(sub_dir))
+    t1 = nib.load(os.path.join(sub_dir, 'mri/orig.mgz'))
+    t1_arr = np.asarray(t1.dataobj)
+    if t1_arr.dtype != np.uint8:
+        t1_arr = np.clip(np.rint(t1_arr), 0, 255)
+    t1_max = float(np.percentile(t1_arr[t1_arr > 0], 99.5)) if np.any(t1_arr > 0) else 255.0
+    doc = {
+        'version': 11,
+        'scene': {}, 'layout': {}, 'ui': {}, 'volume': {'matcap': 'cortex'},
+        'mesh': {}, 'draw': {}, 'interaction': {},
+        'clipPlanes': [0, 0, 0, 2] * 6,
+        'colormaps': {LABEL_COLORMAP_NAME: label_colormap()},
+        'volumes': [
+            _nv_volume('orig.mgz', t1_arr, t1.affine, t1.header.get_zooms(), 'gray', 1, 0, t1_max),
+            _nv_volume('seg_mask.nii.gz', mask_arr, mask_mgz.affine, mask_mgz.header.get_zooms(),
+                       LABEL_COLORMAP_NAME, 0.6, 0, len(our_map), label=True),
+        ],
+        'meshes': [], 'annotationConfig': {},
+    }
+    nvd_path = os.path.join(dest_dir, sid, 'Kinderseg_labels.nvd')
+    with open(nvd_path, 'w') as f:
+        json.dump(doc, f)
+    logging.info(f"Created NiiVue document: {nvd_path}")
 
 # Main workflow
 def process_subject(sub_dir):
     convert_mgz_to_nii(sub_dir)
-    create_masks(sub_dir)
-
-def create_freesurfer_color_lut(filename):
-    content = """# No. Label Name                          R    G    B    A
- 0   Unknown                               0    0    0    0
- 1   Frontal                             70  130  180    0
- 2   Hippocampus                        245  245  245    0
- 3   Frontal_Parietal                  205   62   78    0
- 4   Parietal                           120   18  134    0
- 5   Insula                             196   58  250    0
- 6   Cingulate                           0  148    0    0
- 7   Occipital                         220  248  164    0
- 8   BasalGanglia                      230  148   34    0
- 9   Thalamus                            0  118   14    0
-10   Cerebellum                          0  118   14    0
-11   CorpusCallosum                     122  186  220    0
-12   Ventricles                         236   13  176    0
-13   VentralDC                          12   48  255    0
-14   WM                                204  182  142    0
-15   Brainstem                          42  204  164    0
-16   Temporal                           119  159  176    0
-"""
-
-    with open(filename, 'w') as file:
-        file.write(content)
+    mask_mgz, mask_arr = create_masks(sub_dir)
+    create_niivue_document(sub_dir, mask_mgz, mask_arr)
 
 
 
